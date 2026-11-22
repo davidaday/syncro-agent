@@ -9,6 +9,7 @@
 # Options:
 #   --skip-os-check      Always pass --skip-os-check to the installer.
 #   --no-skip-os-check   Never pass --skip-os-check (default: auto-detect).
+#   --skip-fuse-check    Don't stop when /dev/fuse is missing.
 #   -h, --help           Show this help.
 
 set -euo pipefail
@@ -18,10 +19,20 @@ SERVICE_CANDIDATES="syncro.service syncro-agent.service"
 # Distro IDs the Syncro installer supports without --skip-os-check.
 SUPPORTED_IDS="ubuntu debian rhel centos fedora"
 VERIFY_TIMEOUT=30
+# The agent runs as an AppImage, which needs FUSE.
+FUSE_DEV="${SYNCRO_FUSE_DEV:-/dev/fuse}"
+MAX_LINK_TRIES=3
 
 info() { printf '==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf '\nFAILURE: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF_USAGE'
+Usage: install [--skip-os-check | --no-skip-os-check] [--skip-fuse-check] ["<installer link>"]
+Prompts for the installer link if none is given.
+EOF_USAGE
+}
 
 # Print the first installed Syncro unit, or nothing.
 find_service() {
@@ -34,20 +45,83 @@ find_service() {
     done
 }
 
-usage() {
-    cat <<'EOF_USAGE'
-Usage: install [--skip-os-check | --no-skip-os-check] ["<installer link>"]
-Prompts for the installer link if none is given.
-EOF_USAGE
+# Stop with instructions if FUSE is unavailable (the agent cannot start without it).
+check_fuse() {
+    [[ "$skip_fuse_check" == 1 || -e "$FUSE_DEV" ]] && return 0
+    modprobe fuse >/dev/null 2>&1 || true
+    [[ -e "$FUSE_DEV" ]] && return 0
+
+    local virt
+    virt="$(systemd-detect-virt -c 2>/dev/null || true)"
+    if [[ "$virt" == lxc ]]; then
+        die "$FUSE_DEV is not available in this LXC container, and the Syncro agent needs FUSE to run.
+  On the Proxmox host, enable it: container > Options > Features > FUSE
+  (or: pct set <CTID> --features fuse=1, keeping any existing features such as nesting=1).
+  Then restart the container and run this script again. (Bypass with --skip-fuse-check.)"
+    fi
+    die "$FUSE_DEV is not available, and the Syncro agent needs FUSE to run.
+  Load the fuse kernel module (modprobe fuse) or enable FUSE for this machine, then run this script again.
+  (Bypass with --skip-fuse-check.)"
+}
+
+# Trim whitespace and any surrounding quotes from a pasted link.
+clean_link() {
+    printf '%s' "$1" | sed -e 's/^[[:space:]"'\''“”]*//' -e 's/[[:space:]"'\''“”]*$//'
+}
+
+valid_link() {
+    [[ "$1" == https://*download_linux_agent_installers* ]]
+}
+
+BAD_LINK_MSG="That doesn't look like a Syncro Linux installer link (expected https://...download_linux_agent_installers?...)."
+
+# Wait for the Syncro service to be active and stay active, then report.
+# $1: exit code of the step before; $2: that step's name; $3: success message.
+verify_and_report() {
+    local rc="$1" step="$2" success_msg="$3" active="" enabled="" i
+    info "Verifying Syncro service..."
+    SERVICE=""
+    for ((i = 0; rc == 0 && i < VERIFY_TIMEOUT; i++)); do
+        [[ -n "$SERVICE" ]] || SERVICE="$(find_service)"
+        if [[ -n "$SERVICE" ]] && systemctl is-active --quiet "$SERVICE"; then
+            # Make sure it doesn't drop straight back out (crash loop).
+            sleep 3
+            if systemctl is-active --quiet "$SERVICE"; then active=1; break; fi
+        fi
+        sleep 1
+    done
+    [[ -n "$SERVICE" ]] || SERVICE="$(find_service)"
+    [[ -n "$SERVICE" ]] && enabled="$(systemctl is-enabled "$SERVICE" 2>/dev/null || true)"
+
+    if [[ $rc -eq 0 && -n "$active" ]]; then
+        printf '\nSUCCESS: %s\n' "$success_msg"
+        printf '  Service: %s is active (enabled: %s)\n' "$SERVICE" "${enabled:-unknown}"
+        exit 0
+    fi
+
+    printf '\n' >&2
+    [[ $rc -ne 0 ]] && warn "$step exited with code $rc."
+    if [[ -z "$SERVICE" ]]; then
+        warn "No Syncro systemd unit found (looked for: $SERVICE_CANDIDATES)."
+    elif [[ -z "$active" ]]; then
+        warn "$SERVICE is not active (enabled: ${enabled:-unknown})."
+    fi
+    if command -v journalctl >/dev/null 2>&1 && [[ -n "$SERVICE" ]]; then
+        printf '\nLast service log lines:\n' >&2
+        journalctl -u "$SERVICE" -n 20 --no-pager >&2 || true
+    fi
+    die "The Syncro agent is not running."
 }
 
 # --- Arguments --------------------------------------------------------------
 skip_os_mode="auto"
+skip_fuse_check=0
 link=""
 for arg in "$@"; do
     case "$arg" in
         --skip-os-check)    skip_os_mode="yes" ;;
         --no-skip-os-check) skip_os_mode="no" ;;
+        --skip-fuse-check)  skip_fuse_check=1 ;;
         -h|--help)          usage; exit 0 ;;
         -*)                 die "Unknown option: $arg" ;;
         *)                  link="$arg" ;;
@@ -71,22 +145,35 @@ if [[ -n "$SERVICE" ]]; then
         printf '\nSUCCESS: Syncro agent is already installed and %s is running. Nothing to do.\n' "$SERVICE"
         exit 0
     fi
-    die "$SERVICE exists but is not running. Check: systemctl status $SERVICE"
+    info "Syncro agent is installed but $SERVICE is not running; restarting it."
+    check_fuse
+    set +e
+    systemctl restart "$SERVICE"
+    rc=$?
+    set -e
+    verify_and_report "$rc" "systemctl restart" "Syncro agent on $(hostname) is running again."
 fi
 
+check_fuse
+
 # --- Installer link ---------------------------------------------------------
-if [[ -z "$link" ]]; then
+if [[ -n "$link" ]]; then
+    link="$(clean_link "$link")"
+    valid_link "$link" || die "$BAD_LINK_MSG"
+else
     # Read from the terminal so this works when the script is piped into bash.
     { exec 3<>/dev/tty; } 2>/dev/null \
         || die "No installer link given and no terminal to prompt on. Pass the link as an argument."
-    printf 'Paste the Syncro Linux installer link: ' >&3
-    IFS= read -r link <&3
+    for ((try = 1; try <= MAX_LINK_TRIES; try++)); do
+        printf 'Paste the Syncro Linux installer link: ' >&3
+        IFS= read -r link <&3 || true
+        link="$(clean_link "$link")"
+        valid_link "$link" && break
+        printf '%s\n' "$BAD_LINK_MSG" >&3
+    done
     exec 3>&-
+    valid_link "$link" || die "No valid installer link after $MAX_LINK_TRIES tries."
 fi
-# Trim whitespace and any surrounding quotes from a pasted link.
-link="$(printf '%s' "$link" | sed -e 's/^[[:space:]"'\''“”]*//' -e 's/[[:space:]"'\''“”]*$//')"
-[[ "$link" == https://*download_linux_agent_installers* ]] \
-    || die "That doesn't look like a Syncro Linux installer link (expected https://...download_linux_agent_installers?...)."
 
 # --- Download ---------------------------------------------------------------
 workdir="$(mktemp -d /tmp/syncro-install.XXXXXX)"
@@ -143,34 +230,4 @@ set +e
 rc=$?
 set -e
 
-# --- Verify -----------------------------------------------------------------
-info "Verifying Syncro service..."
-active=""
-SERVICE=""
-for ((i = 0; rc == 0 && i < VERIFY_TIMEOUT; i++)); do
-    [[ -n "$SERVICE" ]] || SERVICE="$(find_service)"
-    if [[ -n "$SERVICE" ]] && systemctl is-active --quiet "$SERVICE"; then active=1; break; fi
-    sleep 1
-done
-[[ -n "$SERVICE" ]] || SERVICE="$(find_service)"
-enabled=""
-[[ -n "$SERVICE" ]] && enabled="$(systemctl is-enabled "$SERVICE" 2>/dev/null || true)"
-
-if [[ $rc -eq 0 && -n "$active" ]]; then
-    printf '\nSUCCESS: Syncro agent installed on %s.\n' "$(hostname)"
-    printf '  Service: %s is active (enabled: %s)\n' "$SERVICE" "${enabled:-unknown}"
-    exit 0
-fi
-
-printf '\n' >&2
-[[ $rc -ne 0 ]] && warn "Installer exited with code $rc."
-if [[ -z "$SERVICE" ]]; then
-    warn "No Syncro systemd unit found (looked for: $SERVICE_CANDIDATES)."
-elif [[ -z "$active" ]]; then
-    warn "$SERVICE is not active (enabled: ${enabled:-unknown})."
-fi
-if command -v journalctl >/dev/null 2>&1 && [[ -n "$SERVICE" ]]; then
-    printf '\nLast service log lines:\n' >&2
-    journalctl -u "$SERVICE" -n 20 --no-pager >&2 || true
-fi
-die "Syncro agent installation did not complete."
+verify_and_report "$rc" "Installer" "Syncro agent installed on $(hostname)."
