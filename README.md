@@ -31,7 +31,14 @@ If the agent is already installed, the script doesn't reinstall it. If the servi
 
 ## Proxmox LXC containers
 
-LXC containers don't have FUSE by default. On the Proxmox host, open the container's Options > Features and enable FUSE, or run `pct set <CTID> --features fuse=1`. That command replaces the whole feature list, so include any features already set, such as `nesting=1`. Restart the container, then run the script.
+LXC containers don't have FUSE by default. On the Proxmox host:
+
+1. Find the container's CTID: `pct list | grep -w <hostname>`. The CTID is in the VMID column; run `hostname` in the container if you're not sure of its name.
+2. Check its current features: `pct config <CTID> | grep features`.
+3. Enable FUSE in the container's Options > Features, or run `pct set <CTID> --features fuse=1`. That command replaces the whole list, so include what step 2 showed, e.g. `--features nesting=1,fuse=1`.
+4. Restart the container (`pct reboot <CTID>`), then run the script.
+
+When FUSE is missing, the script prints these steps with the container's hostname filled in.
 
 If the agent was installed before FUSE was enabled, enable FUSE and run the script again. It restarts the service without registering a duplicate device.
 

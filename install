@@ -54,10 +54,17 @@ check_fuse() {
     local virt
     virt="$(systemd-detect-virt -c 2>/dev/null || true)"
     if [[ "$virt" == lxc ]]; then
+        local host
+        host="$(hostname 2>/dev/null || echo '<hostname>')"
         die "$FUSE_DEV is not available in this LXC container, and the Syncro agent needs FUSE to run.
-  On the Proxmox host, enable it: container > Options > Features > FUSE
-  (or: pct set <CTID> --features fuse=1, keeping any existing features such as nesting=1).
-  Then restart the container and run this script again. (Bypass with --skip-fuse-check.)"
+  Fix it on the Proxmox host:
+    1. Find this container's CTID (the VMID column):  pct list | grep -w $host
+    2. Check its current features:                    pct config <CTID> | grep features
+    3. Enable FUSE in the web UI (container > Options > Features > FUSE), or run:
+         pct set <CTID> --features fuse=1
+       That command replaces the whole list, so include what step 2 showed, e.g. --features nesting=1,fuse=1
+    4. Restart the container:                         pct reboot <CTID>
+  Then run this script again. (Bypass with --skip-fuse-check.)"
     fi
     die "$FUSE_DEV is not available, and the Syncro agent needs FUSE to run.
   Load the fuse kernel module (modprobe fuse) or enable FUSE for this machine, then run this script again.
