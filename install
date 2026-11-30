@@ -54,16 +54,21 @@ check_fuse() {
     local virt
     virt="$(systemd-detect-virt -c 2>/dev/null || true)"
     if [[ "$virt" == lxc ]]; then
-        local host
+        local host fix
         host="$(hostname 2>/dev/null || echo '<hostname>')"
+        # Host-side one-liner: find the CT by name, add fuse=1 to its existing features, reboot it.
+        fix="$(cat <<'EOF_FIX'
+CT=$(pct list | awk -v h=__HOST__ '$NF==h{print $1; exit}'); if [ -z "$CT" ]; then echo "No container named __HOST__"; else f=$(pct config "$CT" | sed -n 's/^features: //p' | sed -E 's/(^|,)fuse=[01]//; s/^,//'); pct set "$CT" --features "${f:+$f,}fuse=1" && pct reboot "$CT"; fi
+EOF_FIX
+)"
+        fix="${fix//__HOST__/$host}"
         die "$FUSE_DEV is not available in this LXC container, and the Syncro agent needs FUSE to run.
-  Fix it on the Proxmox host:
-    1. Find this container's CTID (the VMID column):  pct list | grep -w $host
-    2. Check its current features:                    pct config <CTID> | grep features
-    3. Enable FUSE in the web UI (container > Options > Features > FUSE), or run:
-         pct set <CTID> --features fuse=1
-       That command replaces the whole list, so include what step 2 showed, e.g. --features nesting=1,fuse=1
-    4. Restart the container:                         pct reboot <CTID>
+  Fix it by running this as root on the Proxmox host. It finds this container ($host),
+  adds fuse=1 to its existing features, and reboots it:
+
+$fix
+
+  Or in the web UI: container > Options > Features > FUSE, then restart the container.
   Then run this script again. (Bypass with --skip-fuse-check.)"
     fi
     die "$FUSE_DEV is not available, and the Syncro agent needs FUSE to run.

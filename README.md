@@ -31,14 +31,15 @@ If the agent is already installed, the script doesn't reinstall it. If the servi
 
 ## Proxmox LXC containers
 
-LXC containers don't have FUSE by default. On the Proxmox host:
+LXC containers don't have FUSE by default. To enable it, run this as root on the Proxmox host, replacing `<hostname>` with the container's hostname. It finds the container by name, adds `fuse=1` to its existing features without dropping any, and reboots it:
 
-1. Find the container's CTID: `pct list | grep -w <hostname>`. The CTID is in the VMID column; run `hostname` in the container if you're not sure of its name.
-2. Check its current features: `pct config <CTID> | grep features`.
-3. Enable FUSE in the container's Options > Features, or run `pct set <CTID> --features fuse=1`. That command replaces the whole list, so include what step 2 showed, e.g. `--features nesting=1,fuse=1`.
-4. Restart the container (`pct reboot <CTID>`), then run the script.
+```bash
+CT=$(pct list | awk -v h=<hostname> '$NF==h{print $1; exit}'); if [ -z "$CT" ]; then echo "No container named <hostname>"; else f=$(pct config "$CT" | sed -n 's/^features: //p' | sed -E 's/(^|,)fuse=[01]//; s/^,//'); pct set "$CT" --features "${f:+$f,}fuse=1" && pct reboot "$CT"; fi
+```
 
-When FUSE is missing, the script prints these steps with the container's hostname filled in.
+Or use the web UI: container > Options > Features > FUSE, then restart the container.
+
+When FUSE is missing, the script prints this command with the container's hostname already filled in.
 
 If the agent was installed before FUSE was enabled, enable FUSE and run the script again. It restarts the service without registering a duplicate device.
 
