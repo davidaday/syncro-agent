@@ -44,3 +44,7 @@ When FUSE is missing, the script prints this command with the container's hostna
 If the agent was installed before FUSE was enabled, enable FUSE and run the script again. It restarts the service without registering a duplicate device.
 
 Installer links are signed and expire, so don't commit them here.
+
+## Claude project instructions
+
+[docs/syncro-agent-for-new-lxcs.md](docs/syncro-agent-for-new-lxcs.md) is a one-pager for a Claude project. It tells Claude to suggest this install whenever you set up a new LXC container, and covers the FUSE step and how to read the results.
